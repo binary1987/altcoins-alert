@@ -54,29 +54,43 @@ def load_state(path=STATE_FILE):
       NO se resetea por fecha, solo cambia cuando aparece un pico/valle
       nuevo de verdad (asi no se repite el aviso mientras sea "la misma"
       divergencia, ni siquiera al dia siguiente).
+    Si el archivo no existe, esta vacio, esta corrupto o no es un diccionario,
+    se empieza de cero; si existia pero no se pudo leer, se avisa en el log.
     """
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    data = {}
     if os.path.exists(path):
         try:
             with open(path) as f:
                 data = json.load(f)
-        except Exception:
+            if not isinstance(data, dict):
+                raise ValueError(f"se esperaba un diccionario y es {type(data).__name__}")
+        except Exception as e:
+            print(f"Aviso: el archivo de estado {path} está corrupto ({e}), se empieza de cero")
             data = {}
-    else:
-        data = {}
 
     if data.get("date") != today:
         data["date"] = today
         data["sent"] = []
 
-    data.setdefault("sent", [])
-    data.setdefault("div_state", {})
+    if not isinstance(data.get("sent"), list):
+        data["sent"] = []
+    if not isinstance(data.get("div_state"), dict):
+        data["div_state"] = {}
     return data
 
 
+def write_text_atomic(path, text):
+    """Escribe el archivo entero o nada (temporal + renombrado), para que un
+    corte a mitad de escritura no deje el estado o el historico a medias."""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
 def save_state(data, path=STATE_FILE):
-    with open(path, "w") as f:
-        json.dump(data, f)
+    write_text_atomic(path, json.dumps(data))
 
 
 def divergence_key_changed(state, key, price, tolerance=1e-6):
@@ -314,95 +328,100 @@ def main():
     state = load_state()
     sent = set(state.get("sent", []))
 
-    for symbol, coin_id in PAIRS.items():
-        try:
-            prices = get_market_chart_btc(coin_id, days=365)
-        except Exception as e:
-            print(f"Aviso: no se pudo obtener {symbol} ({e})")
-            continue
+    # El estado se guarda SIEMPRE al salir, incluso si un envio a Telegram
+    # falla a mitad: asi las alertas ya enviadas en esta ejecucion no se
+    # repiten en la siguiente.
+    try:
+        for symbol, coin_id in PAIRS.items():
+            try:
+                prices = get_market_chart_btc(coin_id, days=365)
+            except Exception as e:
+                print(f"Aviso: no se pudo obtener {symbol} ({e})")
+                continue
 
-        daily_closes = [p for _, p in prices]
-        weekly_closes = group_last(prices, lambda dt: (dt.isocalendar()[0], dt.isocalendar()[1]))
+            daily_closes = [p for _, p in prices]
+            weekly_closes = group_last(prices, lambda dt: (dt.isocalendar()[0], dt.isocalendar()[1]))
 
-        rsi_daily = compute_rsi(daily_closes)
-        rsi_weekly = compute_rsi(weekly_closes)
+            rsi_daily = compute_rsi(daily_closes)
+            rsi_weekly = compute_rsi(weekly_closes)
 
-        label_daily, color_daily = zone_info(rsi_daily)
-        label_weekly, color_weekly = zone_info(rsi_weekly)
+            label_daily, color_daily = zone_info(rsi_daily)
+            label_weekly, color_weekly = zone_info(rsi_weekly)
 
-        div_daily, div_daily_price = detect_divergence(daily_closes, order=3, min_distance=5)
-        div_weekly, div_weekly_price = detect_divergence(weekly_closes, order=2, min_distance=3)
+            div_daily, div_daily_price = detect_divergence(daily_closes, order=3, min_distance=5)
+            div_weekly, div_weekly_price = detect_divergence(weekly_closes, order=2, min_distance=3)
 
-        if label_daily is None and label_weekly is None and div_daily is None and div_weekly is None:
-            rd = f"{rsi_daily:.0f}" if rsi_daily is not None else "N/A"
-            rw = f"{rsi_weekly:.0f}" if rsi_weekly is not None else "N/A"
-            print(f"{symbol}: sin señales (RSI diario {rd}, semanal {rw})")
-            continue
+            if label_daily is None and label_weekly is None and div_daily is None and div_weekly is None:
+                rd = f"{rsi_daily:.0f}" if rsi_daily is not None else "N/A"
+                rw = f"{rsi_weekly:.0f}" if rsi_weekly is not None else "N/A"
+                print(f"{symbol}: sin señales (RSI diario {rd}, semanal {rw})")
+                continue
 
-        if label_daily:
-            key = f"{symbol}:rsi_daily"
-            if key not in sent:
-                desc = f"RSI diario en {label_daily} ({rsi_daily:.0f})"
-                msg = build_signal_message(color_daily, symbol, desc)
-                print(msg)
-                send_telegram(msg)
-                sent.add(key)
-            else:
-                print(f"{symbol}: RSI diario en {label_daily} pero ya avisado hoy")
+            if label_daily:
+                key = f"{symbol}:rsi_daily"
+                if key not in sent:
+                    desc = f"RSI diario en {label_daily} ({rsi_daily:.0f})"
+                    msg = build_signal_message(color_daily, symbol, desc)
+                    print(msg)
+                    send_telegram(msg)
+                    sent.add(key)
+                else:
+                    print(f"{symbol}: RSI diario en {label_daily} pero ya avisado hoy")
 
-        if label_weekly:
-            key = f"{symbol}:rsi_weekly"
-            if key not in sent:
-                desc = f"RSI semanal en {label_weekly} ({rsi_weekly:.0f})"
-                msg = build_signal_message(color_weekly, symbol, desc)
-                print(msg)
-                send_telegram(msg)
-                sent.add(key)
-            else:
-                print(f"{symbol}: RSI semanal en {label_weekly} pero ya avisado hoy")
+            if label_weekly:
+                key = f"{symbol}:rsi_weekly"
+                if key not in sent:
+                    desc = f"RSI semanal en {label_weekly} ({rsi_weekly:.0f})"
+                    msg = build_signal_message(color_weekly, symbol, desc)
+                    print(msg)
+                    send_telegram(msg)
+                    sent.add(key)
+                else:
+                    print(f"{symbol}: RSI semanal en {label_weekly} pero ya avisado hoy")
 
-        label_combo, color_combo = rsi_combo_info(rsi_daily, rsi_weekly)
-        if label_combo:
-            key = f"{symbol}:rsi_combo"
-            if key not in sent:
-                desc = f"RSI diario y semanal en {label_combo} a la vez (diario {rsi_daily:.0f}, semanal {rsi_weekly:.0f})"
-                msg = build_signal_message(color_combo, symbol, desc)
-                print(msg)
-                send_telegram(msg)
-                sent.add(key)
-            else:
-                print(f"{symbol}: RSI combinado en {label_combo} pero ya avisado hoy")
+            label_combo, color_combo = rsi_combo_info(rsi_daily, rsi_weekly)
+            if label_combo:
+                key = f"{symbol}:rsi_combo"
+                if key not in sent:
+                    desc = f"RSI diario y semanal en {label_combo} a la vez (diario {rsi_daily:.0f}, semanal {rsi_weekly:.0f})"
+                    msg = build_signal_message(color_combo, symbol, desc)
+                    print(msg)
+                    send_telegram(msg)
+                    sent.add(key)
+                else:
+                    print(f"{symbol}: RSI combinado en {label_combo} pero ya avisado hoy")
 
-        div_daily_key = f"{symbol}:div_daily"
-        if div_daily:
-            if divergence_key_changed(state, div_daily_key, div_daily_price):
-                color = "🟢" if div_daily == "alcista" else "🔴"
-                desc = f"Divergencia {div_daily} en diario"
-                msg = build_signal_message(color, symbol, desc)
-                print(msg)
-                send_telegram(msg)
-                state["div_state"][div_daily_key] = div_daily_price
-            else:
-                print(f"{symbol}: divergencia {div_daily} diaria, mismo extremo ya avisado")
-        elif div_daily_key in state["div_state"]:
-            del state["div_state"][div_daily_key]
+            div_daily_key = f"{symbol}:div_daily"
+            if div_daily:
+                if divergence_key_changed(state, div_daily_key, div_daily_price):
+                    color = "🟢" if div_daily == "alcista" else "🔴"
+                    desc = f"Divergencia {div_daily} en diario"
+                    msg = build_signal_message(color, symbol, desc)
+                    print(msg)
+                    send_telegram(msg)
+                    state["div_state"][div_daily_key] = div_daily_price
+                else:
+                    print(f"{symbol}: divergencia {div_daily} diaria, mismo extremo ya avisado")
+            elif div_daily_key in state["div_state"]:
+                del state["div_state"][div_daily_key]
 
-        div_weekly_key = f"{symbol}:div_weekly"
-        if div_weekly:
-            if divergence_key_changed(state, div_weekly_key, div_weekly_price):
-                color = "🟢" if div_weekly == "alcista" else "🔴"
-                desc = f"Divergencia {div_weekly} en semanal"
-                msg = build_signal_message(color, symbol, desc)
-                print(msg)
-                send_telegram(msg)
-                state["div_state"][div_weekly_key] = div_weekly_price
-            else:
-                print(f"{symbol}: divergencia {div_weekly} semanal, mismo extremo ya avisado")
-        elif div_weekly_key in state["div_state"]:
-            del state["div_state"][div_weekly_key]
+            div_weekly_key = f"{symbol}:div_weekly"
+            if div_weekly:
+                if divergence_key_changed(state, div_weekly_key, div_weekly_price):
+                    color = "🟢" if div_weekly == "alcista" else "🔴"
+                    desc = f"Divergencia {div_weekly} en semanal"
+                    msg = build_signal_message(color, symbol, desc)
+                    print(msg)
+                    send_telegram(msg)
+                    state["div_state"][div_weekly_key] = div_weekly_price
+                else:
+                    print(f"{symbol}: divergencia {div_weekly} semanal, mismo extremo ya avisado")
+            elif div_weekly_key in state["div_state"]:
+                del state["div_state"][div_weekly_key]
 
-    state["sent"] = sorted(sent)
-    save_state(state)
+    finally:
+        state["sent"] = sorted(sent)
+        save_state(state)
 
 
 if __name__ == "__main__":
