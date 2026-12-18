@@ -253,18 +253,27 @@ def main():
     ratio = usdt_dominance / btc_dominance
     print(f"USDT.D hoy: {usdt_dominance:.2f}% | BTC.D hoy: {btc_dominance:.2f}% | Ratio USDT.D/BTC.D: {ratio:.4f}")
 
-    is_new_dom = append_history(usdt_dominance, path=HISTORY_FILE)
-    is_new_ratio = append_history(ratio, path=RATIO_HISTORY_FILE)
-    print("USDT.D: guardado punto de hoy" if is_new_dom else "USDT.D: ya existia punto para hoy")
-    print("Ratio: guardado punto de hoy" if is_new_ratio else "Ratio: ya existia punto para hoy")
-
-    # Las dos metricas son independientes: si una falla, la otra se procesa
-    # igualmente y el job termina en rojo al final.
+    # Las dos metricas son independientes, tambien al guardar el punto de hoy:
+    # si el historico de una esta corrupto, el de la otra se sigue guardando
+    # (cada dia perdido no se puede reconstruir) y el job termina en rojo.
     failures = []
+    for name, value, path in (
+        ("USDT.D", usdt_dominance, HISTORY_FILE),
+        ("Ratio USDT.D/BTC.D", ratio, RATIO_HISTORY_FILE),
+    ):
+        try:
+            is_new = append_history(value, path=path)
+            print(f"{name}: guardado punto de hoy" if is_new else f"{name}: ya existia punto para hoy")
+        except Exception as e:
+            print(f"ERROR al guardar el punto de {name}: {type(e).__name__}: {e}")
+            failures.append(name)
+
     for name, prefix, title, hist, state in (
         ("USDT.D", "usdtd", "USDT Dominance (USDT.D)", HISTORY_FILE, STATE_FILE),
         ("Ratio USDT.D/BTC.D", "ratio", "USDT.D / BTC.D", RATIO_HISTORY_FILE, RATIO_STATE_FILE),
     ):
+        if name in failures:
+            continue  # su historico no se pudo leer/guardar: ya esta contado como fallo
         try:
             run_metric(name, prefix, title, hist, state)
         except Exception as e:
