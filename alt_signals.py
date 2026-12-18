@@ -327,6 +327,7 @@ def build_signal_message(color, symbol, description):
 def main():
     state = load_state()
     sent = set(state.get("sent", []))
+    pairs_ok = 0
 
     # El estado se guarda SIEMPRE al salir, incluso si un envio a Telegram
     # falla a mitad: asi las alertas ya enviadas en esta ejecucion no se
@@ -338,6 +339,7 @@ def main():
             except Exception as e:
                 print(f"Aviso: no se pudo obtener {symbol} ({e})")
                 continue
+            pairs_ok += 1
 
             daily_closes = [p for _, p in prices]
             weekly_closes = group_last(prices, lambda dt: (dt.isocalendar()[0], dt.isocalendar()[1]))
@@ -422,6 +424,11 @@ def main():
     finally:
         state["sent"] = sorted(sent)
         save_state(state)
+
+    # Un par suelto que falla solo se avisa en el log; si fallan TODOS (CoinGecko
+    # caido, clave mala) el job acaba en rojo para que se vea en GitHub.
+    if pairs_ok == 0:
+        raise RuntimeError("No se pudo obtener ningún par de CoinGecko")
 
 
 if __name__ == "__main__":
